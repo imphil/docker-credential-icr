@@ -1,7 +1,8 @@
 [package]
 name = "docker-credential-icr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Philipp Wagner"]
 description = "Docker credential helper for IBM Cloud Container Registry using OAuth2"
 license = "Apache-2.0"
@@ -45,6 +46,9 @@ rand = "0.10.0"
 
 # Hex encoding
 hex = "0.4.3"
+
+# Reading the account from the access token (a JWT)
+base64 = "0.22.1"
 
 # Logging
 tracing = "0.1.41"

@@ -2,12 +2,13 @@ use crate::error::{CredentialError, Result};
 use axum::{
     Router,
     extract::Query,
-    response::{Html, IntoResponse},
+    http::StatusCode,
+    response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 use serde::Deserialize;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, info, warn};
 
@@ -26,8 +27,12 @@ pub struct CallbackResult {
 
 /// Start a local HTTP server to handle OAuth2 callback and return the bound port
 /// Automatically finds an available port and returns it along with a receiver for the callback result
+///
+/// `/sign-in` redirects to `authorization_url` once it is set: the page the
+/// browser opens, also again for a closed tab (see coordination.rs).
 pub async fn start_callback_server(
     expected_state: String,
+    authorization_url: Arc<OnceLock<String>>,
 ) -> Result<(u16, tokio::sync::oneshot::Receiver<Result<CallbackResult>>)> {
     info!("Starting OAuth callback server");
 
@@ -35,14 +40,19 @@ pub async fn start_callback_server(
     let tx = Arc::new(Mutex::new(Some(tx)));
     let expected_state = Arc::new(expected_state);
 
-    let app = Router::new().route(
-        "/",
-        get({
-            let tx = Arc::clone(&tx);
-            let expected_state = Arc::clone(&expected_state);
-            move |query: Query<AuthCallback>| handle_callback(query, tx, expected_state)
-        }),
-    );
+    let app = Router::new()
+        .route(
+            "/",
+            get({
+                let tx = Arc::clone(&tx);
+                let expected_state = Arc::clone(&expected_state);
+                move |query: Query<AuthCallback>| handle_callback(query, tx, expected_state)
+            }),
+        )
+        .route(
+            "/sign-in",
+            get(move || async move { sign_in_redirect(authorization_url.get()) }),
+        );
 
     // Port 0 lets the operating system find an available port.
     let addr = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -70,6 +80,17 @@ pub async fn start_callback_server(
     Ok((bound_port, rx))
 }
 
+fn sign_in_redirect(authorization_url: Option<&String>) -> Response {
+    match authorization_url {
+        Some(url) => Redirect::temporary(url).into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The sign-in is starting; reload this page.",
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_callback(
     Query(callback): Query<AuthCallback>,
     tx: Arc<Mutex<Option<oneshot::Sender<Result<CallbackResult>>>>>,
@@ -78,15 +99,40 @@ async fn handle_callback(
     debug!("Received OAuth callback");
 
     let result = process_callback(callback, &expected_state);
+    let page = if result.is_ok() {
+        RESULT_PAGE
+            .replace("{color}", "#24a148")
+            .replace("{icon}", CHECKMARK)
+            .replace("{title}", "Authentication successful")
+            .replace(
+                "{message}",
+                "You have successfully authenticated with IBM Cloud Container Registry.",
+            )
+    } else {
+        RESULT_PAGE
+            .replace("{color}", "#da1e28")
+            .replace("{icon}", CROSS)
+            .replace("{title}", "Authentication failed")
+            .replace(
+                "{message}",
+                "The sign-in to IBM Cloud did not succeed. Run the Docker command again to retry.",
+            )
+    };
 
     // Send result through channel
     if let Some(sender) = tx.lock().await.take() {
         let _ = sender.send(result);
     }
 
-    // Return HTML response to browser (IBM Carbon-inspired design)
-    Html(
-        r#"
+    Html(page)
+}
+
+const CHECKMARK: &str = r#"<path d="M13 24l-9-9 1.414-1.414L13 21.171 26.586 7.586 28 9 13 24z"/>"#;
+const CROSS: &str = r#"<path d="M24 9.4L22.6 8 16 14.6 9.4 8 8 9.4 14.6 16 8 22.6 9.4 24 16 17.4 22.6 24 24 22.6 17.4 16 24 9.4z"/>"#;
+
+/// The page the browser shows after the sign-in ({color}, {icon}, {title}
+/// and {message} are replaced; IBM Carbon-inspired design).
+const RESULT_PAGE: &str = r#"
         <!DOCTYPE html>
         <html lang="en">
         <head>
@@ -120,7 +166,7 @@ async fn handle_callback(
                 .icon-container {
                     width: 48px;
                     height: 48px;
-                    background-color: #24a148;
+                    background-color: {color};
                     border-radius: 50%;
                     display: flex;
                     align-items: center;
@@ -160,20 +206,18 @@ async fn handle_callback(
             <div class="container">
                 <div class="icon-container">
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-                        <path d="M13 24l-9-9 1.414-1.414L13 21.171 26.586 7.586 28 9 13 24z"/>
+                        {icon}
                     </svg>
                 </div>
-                <h1>Authentication successful</h1>
-                <p>You have successfully authenticated with IBM Cloud Container Registry.</p>
+                <h1>{title}</h1>
+                <p>{message}</p>
                 <p>You can now close this window.</p>
                 <div class="divider"></div>
                 <p class="footer">IBM Cloud Container Registry credential helper</p>
             </div>
         </body>
         </html>
-        "#,
-    )
-}
+        "#;
 
 fn process_callback(callback: AuthCallback, expected_state: &str) -> Result<CallbackResult> {
     // Check for OAuth errors

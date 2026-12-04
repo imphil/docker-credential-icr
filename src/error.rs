@@ -44,6 +44,22 @@ pub enum CredentialError {
     #[error("Authentication error: {0}")]
     AuthenticationError(String),
 
+    /// The sign-in another helper process waited for ended without a token.
+    #[error(
+        "The IBM Cloud sign-in in your browser was not finished. Run the command again to sign in."
+    )]
+    SignInNotFinished,
+
+    #[error("The IBM Cloud sign-in was not finished within {0} minutes.")]
+    SignInTimedOut(u64),
+
+    #[error("Another docker-credential-icr is still busy with the IBM Cloud sign-in.")]
+    Busy,
+
+    /// IAM refused the refresh token (expired or revoked): a new login is needed.
+    #[error("Token refresh rejected: {0}")]
+    RefreshRejected(String),
+
     #[error("Network error: {0}")]
     NetworkError(String),
 }

@@ -281,11 +281,17 @@ impl TokenStore {
                                 info!("Token refreshed successfully");
                                 Ok(Some(new_token))
                             }
-                            Err(e) => {
-                                warn!("Failed to refresh token: {}", e);
-                                // Delete the expired token
+                            Err(CredentialError::RefreshRejected(e)) => {
+                                warn!("Refresh token rejected: {}", e);
+                                // The login is gone: delete the expired token
                                 let _ = self.delete_token();
                                 Ok(None)
+                            }
+                            Err(e) => {
+                                // Offline or IAM unavailable: keep the login
+                                // for the next try.
+                                warn!("Failed to refresh token: {}", e);
+                                Err(e)
                             }
                         }
                     } else {
@@ -361,10 +367,18 @@ impl TokenStore {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Err(CredentialError::AuthenticationError(format!(
-                "Token refresh failed with status {}: {}",
-                status, body
-            )));
+            let message = format!("Token refresh failed with status {}: {}", status, body);
+            // 400 (invalid_grant) and 401: the refresh token is no longer
+            // valid. Anything else may pass, so the login is kept.
+            return Err(
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    || status == reqwest::StatusCode::UNAUTHORIZED
+                {
+                    CredentialError::RefreshRejected(message)
+                } else {
+                    CredentialError::AuthenticationError(message)
+                },
+            );
         }
 
         // Parse response

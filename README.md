@@ -47,6 +47,46 @@ As long as this token is valid, the user is not prompted to log in again.
    docker push icr.io/namespace/image:tag
    ```
 
+## Parallel requests share one sign-in
+
+Docker starts one helper process per credential request, so parallel pulls run several helpers at once. They
+coordinate through a lock file in a per-user directory (`$XDG_RUNTIME_DIR` or `~/.cache` on Linux,
+`~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows; `DOCKER_CREDENTIAL_ICR_STATE_DIR` overrides it):
+
+- Only one helper at a time reads, refreshes or replaces the stored token, so their writes never mix and a token
+  is never refreshed twice.
+- Only one helper opens the IBM Cloud sign-in in the browser. The others wait for it and then use its token.
+- If the sign-in is not finished after 15 seconds, a waiting helper opens its page again (at most every 15 seconds),
+  so a closed or hidden tab comes back. Running the Docker command again after closing the tab therefore brings
+  the sign-in back; there is no second sign-in.
+- If the sign-in ends without a token (cancelled, or not finished within 10 minutes), the waiting helpers fail
+  with "The IBM Cloud sign-in in your browser was not finished. Run the command again to sign in." instead of each
+  opening a new sign-in.
+
+`get --show` opens a sign-in that another helper waits for right away (for tools with a "Show sign-in page"
+button).
+
+One sign-in serves all ICR registries (`icr.io`, `us.icr.io`, `de.icr.io`, ...): they share one stored token.
+
+## Checking the sign-in without signing in
+
+`check` tells whether the helper has a valid IBM Cloud sign-in, without ever opening the browser, so tools can show
+the sign-in state and ask the user before starting the sign-in. It reads the registry from stdin like `get`, uses
+the stored token and refreshes it when needed.
+
+```bash
+echo icr.io | docker-credential-icr check
+# Signed in: {"ServerURL":"icr.io","Email":"jane.doe@ibm.com","Name":"Jane Doe"}, exit code 0
+# Sign-in needed (`get` would open the IBM Cloud sign-in): exit code 3
+# A sign-in started by another `get` is waiting in the browser: exit code 4
+# Any other problem, for example offline: the message on stderr, exit code 1
+```
+
+The account comes from the access token; the token itself is never printed.
+
+A stored sign-in is only removed when IBM Cloud IAM rejects its refresh token. When the refresh fails for another
+reason (offline, IAM unavailable), `get` and `check` report the error and keep the sign-in.
+
 ## Development
 
 The easiest way to start development is to [use the Dev Container in this repository](https://code.visualstudio.com/docs/devcontainers/containers#_quick-start-open-a-git-repository-or-github-pr-in-an-isolated-container-volume).

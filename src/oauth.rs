@@ -3,6 +3,9 @@ use crate::oidc::{OidcConfiguration, fetch_oidc_config};
 use crate::server::start_callback_server;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use tracing::{debug, info};
 use url::Url;
 
@@ -17,44 +20,57 @@ pub struct TokenResponse {
 }
 
 /// Perform complete OAuth2 authorization flow and return token response
-pub async fn perform_oauth_flow() -> Result<TokenResponse> {
+/// A sign-in waiting for the user in the browser.
+pub struct PendingSignIn {
+    /// Port of the local server: `sign_in_page(port)` opens the sign-in.
+    pub port: u16,
+    /// Completes with the tokens once the user signed in.
+    pub done: Pin<Box<dyn Future<Output = Result<TokenResponse>> + Send>>,
+}
+
+/// The local page that starts (or resumes) the sign-in: it redirects to the
+/// IBM Cloud sign-in, and IBM Cloud redirects back to the same server.
+pub fn sign_in_page(port: u16) -> String {
+    format!("http://localhost:{}/sign-in", port)
+}
+
+/// Starts the OAuth2 authorization code flow: the local callback server
+/// runs; the browser is not opened yet (see `open_browser`).
+pub async fn start_oauth_flow() -> Result<PendingSignIn> {
     info!("Starting OAuth2 authorization flow");
 
-    // Step 1: Fetch OIDC configuration
     let config = fetch_oidc_config().await?;
 
-    // Step 2: Generate random state for CSRF protection
     let state = generate_state();
     debug!("Generated state: {}", state);
 
-    // Step 3: Start callback server. The server finds its own port and returns it.
-    let (bound_port, callback_rx) = start_callback_server(state.clone()).await?;
+    let authorization_url = Arc::new(OnceLock::new());
+    let (bound_port, callback_rx) =
+        start_callback_server(state.clone(), Arc::clone(&authorization_url)).await?;
     let redirect_uri = format!("http://localhost:{}/", bound_port);
     info!("Using redirect URI: {}", redirect_uri);
 
-    // Step 4: Build authorization URL with actual bound port
     let auth_url = build_authorization_url(&config, &redirect_uri, &state)?;
-    info!("Opening browser for authentication...");
     debug!("Authorization URL: {}", auth_url);
+    let _ = authorization_url.set(auth_url);
 
-    // Step 5: Open browser after server is ready
-    open_browser(&auth_url)?;
+    let done = async move {
+        let callback_result = callback_rx
+            .await
+            .map_err(|_| CredentialError::ServerError("Callback channel closed".to_string()))??;
+        info!("Received authorization code");
 
-    // Step 6: Wait for authorization code from callback
-    let callback_result = callback_rx
-        .await
-        .map_err(|_| CredentialError::ServerError("Callback channel closed".to_string()))??;
-    info!("Received authorization code");
-
-    // Step 7: Exchange authorization code for tokens
-    let token_response =
-        exchange_code_for_token(&config, &callback_result.code, &redirect_uri).await?;
-
-    info!("Successfully obtained access token");
-    Ok(token_response)
+        let token_response =
+            exchange_code_for_token(&config, &callback_result.code, &redirect_uri).await?;
+        info!("Successfully obtained access token");
+        Ok(token_response)
+    };
+    Ok(PendingSignIn {
+        port: bound_port,
+        done: Box::pin(done),
+    })
 }
 
-/// Build the OAuth2 authorization URL
 fn build_authorization_url(
     config: &OidcConfiguration,
     redirect_uri: &str,
@@ -83,7 +99,9 @@ fn generate_state() -> String {
 }
 
 /// Open the authorization URL in the default browser
-fn open_browser(url: &str) -> Result<()> {
+/// Opens `url` in the user's browser.
+pub fn open_browser(url: &str) -> Result<()> {
+    info!("Opening browser for authentication...");
     webbrowser::open(url)
         .map_err(|e| CredentialError::BrowserError(format!("Failed to open browser: {}", e)))?;
     Ok(())
